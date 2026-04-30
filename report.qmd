@@ -1,0 +1,618 @@
+---
+title: "Dynamic Stiffness of Foam"
+author: "Nathan Remaly"
+date: "2025-05-07"
+format: pdf
+---
+
+```{r}
+#| echo: false
+#| include: false
+#| label: front-matter
+#| warning: false
+# clean up & set default chunk options
+rm(list = ls())
+knitr::opts_chunk$set(echo = FALSE)
+
+# packages
+library(tinytex)   # for example
+library(tidyverse)
+library(ggplot2)
+library(dplyr)
+library(mosaic)
+library(gridExtra)
+library(car)
+library(GGally)
+library(readxl)
+library(lme4)
+library(ggthemes)
+
+raw_data_updated <- read_excel("Foster_Mines_Capstone_Data.xlsx")
+
+# separate sample code
+new_data_1 <- raw_data_updated%>%
+  separate(SampleCode, into = c(NA, "Type", "poro",  "ID"), sep = "_")
+  
+# pivot
+new_data_final <- new_data_1 %>%
+  pivot_longer(
+    cols = matches("^Cyc_[A-N]$|^E1_MPA_Cyc_[A-N]$|^tandelta_Cyc_[A-N]$|^Estatic_MPA_Cyc_[A-N]$|^NVP_Cyc_[A-N]"),  
+    names_to = c(".value", "Cycle"),                  
+    names_pattern = "^(.*Cyc)_([A-N])$"               
+  ) %>%
+  mutate(Cycle = str_remove(Cycle, "Cyc_"))          
+new_data_final <- na.omit(new_data_final)  
+
+outlierData <- new_data_final %>%
+  filter(
+    ID == c(100, 133, 150)
+  )
+
+# keep with outliers to use in appendix
+data150 <- new_data_final
+
+# remove outlier 150, cycle I
+new_data_final <- new_data_final[-491, ]
+
+# remove all unnecessary response variables
+drop <- c("tandelta_Cyc", "Estatic_MPA_Cyc", "NVP_Cyc")
+data_final <- new_data_final[,!(names(new_data_final) %in% drop)]
+
+data_final <- data_final %>%
+  group_by(ID) %>%
+  mutate(E1_temp = E1_MPA_Cyc[Cycle == "A"],
+         E1_MPA_std = E1_MPA_Cyc / E1_temp, 
+         strainRate = amp*freq) %>%
+  ungroup()
+
+# keep with outliers to use in appendix
+data133 <- data_final
+
+# remove 100 G, 133 I, and 133 J
+data_final <- data_final[-323, ]
+data_final <- data_final[-322, ]
+data_final <- data_final[-221, ]
+
+data_final <- data_final %>%
+  mutate(
+    Stress_kPa = Stress_kPa/10,
+    Relporo = Relporo/10, 
+    amp = amp*10,
+    logCyc = log(Cyc),
+    Type = as.factor(Type),
+    poro = as.factor(poro),
+    time = Cyc/freq,
+    logTime = log(time)) %>%
+  filter(
+    Cyc <= 10000,
+    Cycle != "A")
+
+data_final$strain_bin <- cut(data_final$strain, breaks = 4)
+data_final$amp_bin <- cut(data_final$amp, breaks = 4)
+data_final$freq_bin <- cut(data_final$freq, breaks = 4)
+data_final$relporo_bin <- cut(data_final$Relporo, breaks = 4)
+data_final$stress_bin <- cut(data_final$Stress_kPa, breaks = 4)
+data_final$strainrate_bin <- cut(data_final$strainRate, breaks = 4) 
+data_final$time_bin <- cut(data_final$logTime, breaks = 4)
+data_final$cyc_bin <- cut(data_final$logCyc, breaks = 4)
+
+```
+
+
+## 1. Project Description
+
+Dr. Moira Foster conducted a designed experiment at Colorado School of Mines concerning the stability of different types of foam to be used in helmets for military applications. She took samples of foam with different chemical makeups and porosities and placed them in a machine that repeatedly impacts the sample. Various measurements were kept at different cycle counts, including dynamic stiffness, static stiffness, dampening, and nonlinearity. The study is a hierarchical designed experiment. Due to this study starting as a passion project, we have uneven data which will need to be considered when predictions are made. The study aims to find which type of foam maintains stability after numerous impacts, reflecting military helmets in action. Our group was chosen to conduct discovery on the factors impacting the dynamic stiffness of the foam samples.
+
+
+## 1.1 Research Questions
+
+
+**Question 1:**  Which predictors significantly impact dynamic stiffness?
+
+**Question 2:**  Which chemical makeup has the most stable dynamic stiffness?
+
+
+## 1.2 Variables
+
+Our response variable is called *E1_MPA_std*, which represents the standardized version of dynamic stiffness. We standardized by dividing each value by the dynamic stiffness at cycle A, or the initial dynamic stiffness. Since we are aiming for stability, our goal is to see this standardized metric remain close to 1 over time. Doing this, we also removed all cycle A observations because each will be exactly 1 and would have an undue influence on the model. 
+
+@tbl-variables depicts all possible explanatory variables. The variables have either type "N" - Numerical, or type "C" - Categorical. Also, each variable is either a level 1 or level 2 classification when considering mixed models structuring. 
+
+```{r}
+#| label: tbl-variables
+#| echo: false
+#| tbl-cap: "Summary of variables."
+
+#tbl-variables
+
+variable.desc <- data.frame(Name = c("ID", "Type", "poro", "strain", 
+                                     "Stress_kPa", "Relporo", "freq", 
+                                     "amp", "Cycle", "logCyc"))
+variable.desc$Type <- c("C", "C", "C", "N", "N", "N", "N", 
+                                     "N", "C", "N")
+variable.desc$Level <- c("2", "2", "2", "2", "2", "2", "2", 
+                                     "2", "1", "1")
+variable.desc$Notes <- c("Foam sample ID", 
+                       "Chemical index: 121, 100, 79", 
+                       "Initial porosity: 81, 71", 
+                       "Standardized displacement of the foam", 
+                       "Force measured over area",
+                       "Relative porosity of the sample", 
+                       "Frequency of repeated impacts", 
+                       "Amplitude of repeated impacts", 
+                       "Bins of repeated impacts, given alphabetical assignments", 
+                       "log of the number of repeated impacts")
+
+knitr::kable(variable.desc)
+
+```
+
+We chose to perform a log transform on cycles and time because when we were exploring the relationship between cycles and dynamic stiffness, there was an exponential relationship. This change provided us with better plots to visualize the trends over time. Some outliers were also removed from the data. Motivations behind this are found in the appendix @fig-out150 and @fig-out133. 
+
+
+#  2. Exploratory Data Analysis (EDA)
+
+The counts for the foam sample’s chemical index and porosity combination are summarized in @tbl-counts. From this table, we can see that there are uneven sample counts in the data, which is something that needs to be considered when confirming recommendations from our final model. 
+
+```{r}
+#| label: tbl-counts
+#| echo: false
+#| tbl-cap: "Summary of Foam Types."
+
+#tbl-counts
+
+counts <- data_final %>%
+	count(Type, poro)
+knitr::kable(counts)
+```
+
+
+\newpage
+
+From @fig-linetype, we can see that there is no clear linear relationship between the dynamic stiffness and material type over time. The dynamic stiffness for foam samples with the 121 chemical index appears to have the most variability, and the chemical index 100 foam samples appear to follow the linear trend most closely. In order to answer our research question, we are looking for the foam samples that best fit the line $E1\_MPA\_std =1$.
+
+```{r}
+#| echo: false
+#| label: fig-linetype
+#| warning: false
+#| fig-cap: "Standardized Stiffness over logCyc by Material Type"
+#| fig-align: "center"
+#| fig-width: 10
+#| fig-height: 5
+
+
+#fig-linetype
+
+ggplot(data=data_final,aes(x = logCyc,y=E1_MPA_std, colour = Type))+
+  geom_point()+
+  geom_smooth(method = "lm", se = FALSE)+
+  scale_color_colorblind()
+```
+
+\newpage
+From @fig-lineporo, there appears to be no difference between initial porosity types 81 and 71, thus, they will not be considered in the model. We can see that there is also no clear linear relationship between dynamic stiffness and the initial porosity over time. This is evident in the large spread seen at a higher cycle count. With stability as our main concern, an ideal plot would have a linear trend along $E1\_MPA\_std=1$. 
+
+```{r}
+#| echo: false
+#| label: fig-lineporo
+#| warning: false
+#| fig-cap: "Standardized Stiffness over logCyc by Material Porosity"
+#| fig-align: "center"
+#| fig-width: 10
+#| fig-height: 5
+
+#fig-lineporo
+
+ggplot(data=data_final,aes(x = logCyc,y=E1_MPA_std, colour = poro))+
+  geom_point()+
+  geom_smooth(method = "lm", se = FALSE)+
+  scale_color_colorblind()
+```
+
+When comparing the average dynamic stiffness over log(Cycle) in @fig-avg there are a few key observations to be made. First, it appears that the foam samples with chemical index 100 had the least variability in dynamic stiffness and chemical index 79 had the greatest variability. The average dynamic stiffness from foam samples of chemical index 121 appear to be the furthest away from 1 throughout the log(Cycles). 
+
+```{r}
+#| echo: false
+#| label: fig-avg
+#| warning: false
+#| fig-cap: "caption here"
+
+#fig-avg
+
+ggplot(data_final, aes(x = (logCyc), y = E1_MPA_std, group = Type, color  =Type)) +
+  stat_summary(fun = mean, geom = "line", linewidth = 1.2) +facet_wrap(~Type)+
+  labs(title = "Average Dynamic Stiffness over Cycle, by Type",
+       x = "Cycle", y = "Standardized Dynamic Stiffness") +
+  theme_minimal()+
+  scale_color_colorblind()
+```
+
+In consideration of the potential effect of different relative porosities on dynamic fitness, @fig-Relporo shows dynamic stiffness over log(Cyc) at different relative porosities. Here we can see that not all foam types had samples at each relative porosity and, due to uneven counts, it is difficult to analyze if the trend is consistent across cycles. The samples with chemical index 121 had particularly different trends across log(Cycle) with the varying relative porosities. 
+
+```{r}
+#| label: fig-Relporo
+#| echo: false
+#| fig-cap: "caption"
+
+#fig-Relporo
+
+ggplot(data_final, aes(x = logCyc, y = E1_MPA_std, group = ID, color = Type)) +
+  geom_line(alpha = 0.05) +  # faint lines for individuals
+  stat_smooth(aes(group = Type), method = "lm", se = FALSE, size = 1.2) +  # bold trend line per Type
+  facet_wrap(~relporo_bin) +
+  labs(
+    title = "Dynamic Stiffness Trends by Foam Type and Relative Porosity",
+    x = "Log(Cycle)", y = "Standardized Dynamic Stiffness"
+  ) +
+  theme_minimal()+
+  scale_color_colorblind()
+``` 
+
+
+
+To get an idea of how different strain rates affect the dynamic stiffness of the foam samples, @fig-strainRate looks at dynamic stiffness at different strain rates over logCyc, with lines colored for the chemical index. From this figure, we can see that only samples with chemical index 100 saw strain rates greater than 0.871. We also observe that the lines for all three sample types best follow the line $E1\_MPA\_std=1$ at the lowest strain rate values.
+
+```{r}
+#| label: fig-strainRate
+#| echo: false
+#| fig-cap: "caption"
+
+#fig-strainRate
+
+ggplot(data_final, aes(x = logCyc, y = E1_MPA_std, group = ID, color = Type)) +
+  geom_line(alpha = 0.05) +  # faint lines for individuals
+  stat_smooth(aes(group = Type), method = "lm", se = FALSE, size = 1.2) +  # bold trend line per Type
+  facet_wrap(~strainrate_bin) +
+  labs(
+    title = "Dynamic Stiffness Trends by Foam Type and strain_rate",
+    x = "Log(Cycle)", y = "Standardized Dynamic Stiffness"
+  ) +
+  theme_minimal()+
+  scale_color_colorblind()
+```
+In @fig-freq, we’re exploring a potential interaction between the frequency and dynamic stiffness over logCyc. In the figure we can see that the foam samples with the lowest frequencies had the dynamic stiffness that was the closest to the line $E1\_MPA\_std=1$. 
+
+```{r}
+#| label: fig-freq
+#| echo: false
+#| fig-cap: "caption"
+
+#fig-freq
+
+ggplot(data_final, aes(x = logCyc, y = E1_MPA_std, color = freq_bin)) +
+  geom_smooth(se = FALSE) +
+  labs(title = "Grouped Frequency and logCyc Interaction",
+       color = "Frequency Group")+
+  scale_color_colorblind()
+```
+Similarly, from @fig-amp we see that the lowest values of amplitude had the dynamic stiffness that most closely followed $E1\_MPA\_std=1$. We also observe from this figure that there are no foam samples that were tested at amplitudes between (0.469,0.63]. 
+
+```{r}
+#| label: fig-amp
+#| echo: false
+#| fig-cap: "caption"
+
+#fig-amp
+
+ggplot(data_final, aes(x = logCyc, y = E1_MPA_std, color = amp_bin)) +
+  geom_smooth(se = FALSE) +
+  labs(title = "Grouped Amplitude and logCyc Interaction",
+       color = "Amplitude Group")+
+  scale_color_colorblind()
+```
+@fig-strain shows relatively unstable $ $E1\_MPA\_std$ across logCyc for all groupings of strain. 
+
+```{r}
+#| label: fig-strain
+#| echo: false
+#| fig-cap: "caption"
+
+#fig-strain
+
+ggplot(data_final, aes(x = logCyc, y = E1_MPA_std, color = strain_bin)) +
+  geom_smooth(se = FALSE) +
+  labs(title = "Grouped Frequency and logCyc Interaction",
+       color = "Frequency Group")+
+  scale_color_colorblind()
+```
+
+From our initial explorations of the potential predictors, we see that there is a possible interaction between the type and porosity of the foam samples over the logCycles, as we expected based on the structure of the experiment. However, the porosity of the foam types does not appear to have an effect on $E1\_MPA\_std$. Additionally, we see that frequency and amplitude are potentially linear predictors of $E1\_MPA\_std$ and should be explored within our model. We concluded that relative porosity and strain will not be significant predictors of $E1\_MPA\_std$ over logCyc. We chose not to include stress as a predictor in our model due to the underlying correlation between stress and dynamic stiffness. 
+
+
+# 3. Statistical Analysis 
+
+```{r}
+# CODE HERE FOR REFERENCE LATER
+final_model <- lmer(
+  E1_MPA_std ~ logCyc *(freq+amp+Type)+
+    (1 + logCyc |ID), 
+  data = data_final)
+
+full_model <- lmer(
+  E1_MPA_std ~ logTime * (freq + amp + Relporo + Type * poro)+ 
+    (freq + amp + Relporo + Type * poro)+ 
+    (1 + logTime |ID), 
+  data = data_final
+)
+```
+
+Our model is a mixed model, and it is written as a multi-level equation. The level 1 equation represents a separate model for each foam sample as it changes over logCyc. Its terms include the level 2 equations. The $a_i$ equation shows all the predictors that influence the intercept for each sample, and the $b_i$ equation shows all the predictors that influence the slope for each sample. $\epsilon_{ij}$ represents prediction error in the model, $u_i$ represents the unit-to-unit variability in the intercept, and $v_i$ represents the unit-to-unit variability in the slope. Reference [REF] in the appendix to understand the motivation behind not including initial porosity in the final model.
+
+
+Level 1:
+
+$$ E1\_MPA\_std = a_i + b_i(logCyc) + \epsilon_{ij} $$
+
+$$ \epsilon_{ij} \sim N(0,\sigma_{\epsilon}^2) $$
+
+
+Level 2: 
+
+$$ a_i = \alpha_0 + \alpha_1(freq) +  \alpha_2(amp) +  \alpha_3(Type = 121) + \alpha_4(Type = 79)  + u_i $$
+
+$$ a_i = \beta_0 + \beta_1(freq) +  \beta_2(amp) +  \beta_3(Type = 121) + \beta_4(Type = 79) +  v_i $$
+
+$$ \big(\begin{smallmatrix}
+  u_i \\
+  v_i 
+\end{smallmatrix}\big) \sim N(\big(\begin{smallmatrix}
+  0\\
+  0
+\end{smallmatrix}\big), \big(\begin{smallmatrix}
+  \sigma_u^2 & \sigma_{uv}\\
+  \sigma_{uv} & \sigma_v^2
+\end{smallmatrix}\big)) $$
+
+One of the main assumptions of a linear model is that the relationship between the predictors and the response variable is linear. From @tbl-finalAnova we can see that the majority of our numeric predictors are not linearly related to Dynamic Stiffness. We checked the model conditions for normality and equal variance in the residuals (see appendix @fig-qqFinal) and found that there were some slight concerns with these conditions. So we will make all recommendations from our model based on this information.
+
+
+```{r}
+#| label: tbl-finalAnova
+#| echo: false
+#| tbl-cap: "Anova summary output for our final model."
+
+#tbl-finalAnova
+
+# run Anova
+finalanova <- Anova(final_model)
+
+# place into table
+knitr::kable(finalanova)
+```
+
+The number of cycles (log-transformed) had a modest but statistically significant effect on stiffness, indicating that material properties change with repeated use. Frequency and amplitude were both highly significant, showing that mechanical loading conditions strongly shape stiffness outcomes. Foam type also had a strong main effect, suggesting that baseline stiffness varies across materials. Importantly, there were significant interactions between log(cycles) and each of frequency, amplitude, and foam type. This indicates varying levels of amplitude, frequency and type are different over cycles. In particular, the significant logCyc × Type interaction suggests that some foam types maintain their slopes more consistently across repeated cycles, while others degrade more quickly, 
+
+Summary
+
+On its own, it appears that the effect of logCyc on Dynamic Stiffness is small but significant. Similarly, frequency, amplitude, and Type were all extremely significant on their own with amplitude having the greatest effect on the outcome. LogCyc is significantly different between ID’s,  .The interactions between logCyc and these three other predictors were also extremely significant. This shows that logCyc doesn’t act alone, and it modifies the effects of frequency, amplitude, and Type. The same thing can be said vice versa.
+
+From the summary of our estimates(see Appendix), we see that chemical index 100 was significant on its own and in interaction with logCyc, however, chemical indexes 121 and 79 were not. 
+
+The number of cycles, expressed as log(Cycles), was a significant predictor (estimate = , suggesting that stiffness increases modestly across cycles for the reference foam type. Frequency also showed a significant positive association with stiffness , whereas amplitude had a large estimated effect  but did not reach significance. Foam types 121 and 79 did not differ significantly from the reference type (Type100) at baseline. The interaction between log(Cycles) and frequency suggests that increasing frequency flattens the slope over time, while the interaction with amplitude indicates that higher amplitudes dampen the increase in stiffness with cycles. The interaction between log(Cycles) and Type121 was marginally significant , suggesting that this foam type shows a flatter slope over time, indicating more stability under cyclic loading. The interaction for Type79 was not significant, though it showed a numerically steeper slope compared to the reference.
+
+
+There are significant main effects of log-transformed cycles, frequency, amplitude, and foam type on standardized dynamic stiffness. Additionally, there are significant interactions between cycles and frequency, cycles and amplitude, and cycles and foam type. This indicates that the rate at which dynamic stiffness changes with cycling depends not only on frequency and amplitude but also varies by foam material type.
+
+```{r}
+#| label: tbl-icc
+#| echo: false
+vc <- as.data.frame(VarCorr(final_model))
+between_var <- vc$vcov[1]    # variance of the random intercept (ID)
+within_var  <- vc$vcov[2]    # residual variance
+
+icc_lmer <- between_var / (between_var + within_var)
+icc_lmer
+```
+Our model has an Intraclass Correlation (ICC) of 0.975, which indicates that 97.5% of the total variability in dynamic stiffness is attributable to the differences between individual foam samples. 
+
+# 4. Recommendations 
+
+**Question 1:**  Which predictors significantly impact dynamic stiffness?
+
+We found that the predictors log(Cycle), frequency, amplitude, and foam Type all significantly influenced the standardized dynamic stiffness response. Moreover, there were significant interactions between log(Cycle) and each of these variables, indicating that the slope varied depending on frequency, amplitude, and foam type. This suggests that these predictors not only influence the baseline stiffness level (intercept) but also modify how stiffness evolves with repeated loading (slope). This pattern was also visible in the EDA plots, where differences in the slopes of dynamic stiffness across cycles were observed across foam types and test conditions.
+
+**Question 2:**  Which chemical makeup has the most stable dynamic stiffness?
+
+From our model results, we believe that the foam samples with chemical index 79 should be used in new helmets. However, we do not believe that the porosity of the material is significant, and does not need to be taken into consideration.
+From the plot above, based on logCyc trends, the closest to baseline, 0, is 179, then 100, then followed by type 121. Viewing the Confidence intervals, type 121 did not cross 0 and was therefore the least stable.   
+
+
+# 5. Resources 
+
+Information on mixed models: "Beyond Multiple Linear Regression: Applied Generalized Linear Models and Multilevel Models in R" by Paul Roback and Julie Legler (https://bookdown.org/roback/bookdown-BeyondMLR/) 
+
+
+# 6. Additional Considerations
+
+## Model Conditions
+
+The qq-plots below both look reasonably good, which shows that the errors are normally distributed. This can also be verified with the bar chart below. We can use the scatterplot to additionally verify that the errors have roughly constant variance and that the model is approximately linear. These conditions aren’t great, but are good enough that analysis is still valid. Overall, therefore, the conditions are met.
+
+```{r}
+#| label: fig-qqModel
+#| layout-ncol: 2
+#| fig-cap: "Plots to check model conditions"
+#| fig-subcap:
+#|  - "QQ for Fixed Effects"
+#|  - "QQ for Random Effects"
+#|  - "Residual vs Fitted Values"
+#|  - "Histogram of Residuals "
+
+#fig-qqModel
+
+# model residuals
+qqnorm(residuals(final_model))  
+qqline(residuals(final_model), col = "red")
+
+# random effect
+qqnorm(ranef(final_model)$ID[[1]], main = "Mixed Effects Residuals")  
+qqline(ranef(final_model)$ID[[1]], col = "red")
+
+# residual vs fitted
+plot(fitted(final_model), resid(final_model),
+     ylab = "Residual", xlab = "Fitted Value")
+
+# residual distribution
+hist(resid(final_model), breaks = 30)
+```
+
+## Limitations & Concerns 
+
+The most notable limitation of this model is the uneven study design. There is an uneven distribution of counts within the different predictors considered. For example, there are 9 different frequencies used throughout the study. Most frequencies in the study are chosen to be around 0.5, but there are also values up to 20 in a few cases. This trend of inconsistency is similar in other predictors. The multiple uneven aspects weaken the significance of the model conclusions since we have to consider the uneven terms as a possible underlying error or characteristic. 
+
+We suggest that future research consider a specific experiment design to avoid uneven counts. Both counts within each possible predictor and also even numbers of chemical index and initial porosity. 
+
+
+## Outliers 
+
+Four clear outliers were found in the data and were removed. Sample 150 had a dynamic stiffness value of nearly -7 at cycle 5000. Most other observations have values between 1 and -1. Since it was a singular observation at that scale, we took it as an error instead of an obscure measurement. This is seen clearly in @fig-out150 .
+
+```{r}
+#| label: fig-out150
+#| echo: false
+#| fig-cap: "Outliers ID 133 and 100 with standardized dynamic stiffness 20x larger than the depicted trend."
+
+#tbl-out150
+
+ggplot(data = data150, aes(y = E1_MPA_Cyc, x = Cyc, color = Type)) + 
+  geom_point() + 
+  ggtitle("Dynamic Stiffness over Cycles with outlier 150")+
+  scale_color_colorblind()
+```
+The other obscure observations we found had standardized dynamic stiffness values in the high 20s, showing that the observation is roughly 20x bigger than the baseline. Most other standardized values remain close to 1, thus, we chose to remove sample 100 at cycle 7000, sample 133 at cycle 9000, and sample 133 at cycle 10000. These three values are displayed in @fig-out133. 
+
+```{r}
+#| label: fig-out133
+#| echo: false
+#| fig-cap: "Outliers ID 133 and 100 with standardized dynamic stiffness 20x larger than the depicted trend."
+
+#tbl-out133
+
+ggplot(data = data133, aes(x = log(Cyc), y = E1_MPA_std, col = Type)) + 
+  geom_point() + 
+  ggtitle("Standardized Dynamic Stiffness over logCyc with outliers 100, 133")+
+  scale_color_colorblind()
+```
+
+# Technical Appendix  
+
+## Model Including Initial Porosity  
+
+Despite the intention behind this study to find the ideal chemical index and porosity makeup, we found that initial porosity is insignificant when predicting the dynamic stiffness. As seen in @tbl-poroModel, the *poro* variable has a p-value of 0.87, allowing us to conclude that it is not a significant predictor of dynamic stiffness. 
+
+```{r}
+#| label: tbl-poroModel
+#| echo: false
+#| tbl-cap: "Anova summary output for our model including initial porosity."
+
+#tbl-poroModel
+
+# Create model with porosity 
+poro_model <- lmer(
+  E1_MPA_std ~ logCyc *(freq+amp+Type*poro)+
+    (1 + logCyc |ID), 
+  data = data_final)
+
+# run Anova
+poro_anova <- Anova(poro_model)
+
+# place into table
+knitr::kable(poro_anova)
+```
+
+
+
+\newpage
+### R Script
+```{r ref.label=c('tbl-variables', 'tbl-counts','fig-linetype', 'fig-lineporo', ‘fig-avg’, ‘fig-Relporo’, ‘fig-strainRate’, ‘fig-freq’, ‘fig-amp’, ‘tbl-finalAnova’,  ‘tbl-icc’, ‘fig-qqModel’, ‘fig-out150’, ‘fig-out133’, ‘tbl-poroModel’)}
+#| echo: true
+#| eval: false
+
+# Reprinted code chunks used previously for analysis
+
+
+ggplot(data_final, aes(x = logCyc, y = E1_MPA_std, group = ID, color = Type)) +
+  geom_line(alpha = 0.05) +  # faint lines for individuals
+  stat_smooth(aes(group = Type), method = "lm", se = FALSE, size = 1.2) +  # bold trend line per Type
+  facet_wrap(~relporo_bin) +
+  labs(
+    title = "Dynamic Stiffness Trends by Foam Type and Relative Porosity",
+    x = "Log(Cycle)", y = "Standardized Dynamic Stiffness"
+  ) +
+  theme_minimal()+
+  scale_color_colorblind()
+
+
+ggplot(data_final, aes(x = logCyc, y = E1_MPA_std, group = ID, color = Type)) +
+  geom_line(alpha = 0.05) +  # faint lines for individuals
+  stat_smooth(aes(group = Type), method = "lm", se = FALSE, size = 1.2) +  # bold trend line per Type
+  facet_wrap(~strainrate_bin) +
+  labs(
+    title = "Dynamic Stiffness Trends by Foam Type and strain_rate",
+    x = "Log(Cycle)", y = "Standardized Dynamic Stiffness"
+  ) +
+  theme_minimal()+
+  scale_color_colorblind()
+
+ggplot(data_final, aes(x = logCyc, y = E1_MPA_std, group = ID, color = Type)) +
+  geom_line(alpha = 0.05) +  # faint lines for individuals
+  stat_smooth(aes(group = Type), method = "lm", se = FALSE, size = 1.2) +  # bold trend line per Type
+  facet_wrap(~poro) +
+  labs(
+    title = "Dynamic Stiffness Trends by Foam Type and initial Porosity",
+    x = "Log(Cycle)", y = "Standardized Dynamic Stiffness"
+  ) +
+  theme_minimal()+
+  scale_color_colorblind()
+
+
+ggplot(data_final, aes(x = logCyc, y = E1_MPA_std, group = ID, color = Type)) +
+  geom_line(alpha = 0.05) +  # faint lines for individuals
+  stat_smooth(aes(group = Type), method = "lm", se = FALSE, size = 1.2) +  # bold trend line per Type
+  facet_wrap(~freq_bin) +
+  labs(
+    title = "Dynamic Stiffness Trends by Foam Type and frequency",
+    x = "Log(Cycle)", y = "Standardized Dynamic Stiffness"
+  ) +
+  theme_minimal()+
+  scale_color_colorblind()
+
+ggplot(data_final, aes(x = logCyc, y = E1_MPA_std, group = ID, color = Type)) +
+  geom_line(alpha = 0.05) +  # faint lines for individuals
+  stat_smooth(aes(group = Type), method = "lm", se = FALSE, size = 1.2) +  # bold trend line per Type
+  facet_wrap(~amp_bin) +
+  labs(
+    title = "Dynamic Stiffness Trends by Foam Type and amplitude",
+    x = "Log(Cycle)", y = "Standardized Dynamic Stiffness"
+  ) +
+  theme_minimal()
+
+
+ggplot(data_final, aes(x = logCyc, y = E1_MPA_std, group = ID, color = Type)) +
+  geom_line(alpha = 0.05) +  # faint lines for individuals
+  stat_smooth(aes(group = Type), method = "lm", se = FALSE, size = 1.2) +  # bold trend line per Type
+  facet_wrap(~stress_bin) +
+  labs(
+    title = "Dynamic Stiffness Trends by Foam Type and stress",
+    x = "Log(Cycle)", y = "Standardized Dynamic Stiffness"
+  ) +
+  theme_minimal()+
+  scale_color_colorblind()
+
+
+ggplot(data_final, aes(x=freq_bin, y= E1_MPA_std, color= as.factor(Type)))+
+  geom_boxplot()+
+  scale_color_colorblind()
+
+ggplot(data_final, aes(x=freq_bin, y= E1_MPA_std, color= as.factor(poro)))+
+  geom_boxplot()+
+  scale_color_colorblind()
+
+ggplot(data_final, aes(x=amp_bin, y= E1_MPA_std, color= as.factor(Type)))+
+  geom_boxplot()+
+  scale_color_colorblind()
+
+ggplot(data_final, aes(x=amp_bin, y= E1_MPA_std, color= as.factor(poro)))+
+  geom_boxplot()+
+  scale_color_colorblind()
+```
